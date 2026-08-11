@@ -184,6 +184,47 @@ test('labeled Fable 7d_oi exhaustion → falls back to Opus and succeeds', async
   }
 });
 
+test('model fallback does not confirm a transient 429 from the prior model', async () => {
+  const attempts = [];
+  const upstream = http.createServer(async (req, res) => {
+    const body = await readJsonBody(req);
+    const authorization = req.headers.authorization;
+    attempts.push({ model: body.model, authorization });
+    if (body.model !== 'claude-fable-5') {
+      ok200(res, { ok: true, served: body.model });
+    } else if (authorization.includes('tok-0')) {
+      bare429(res);
+    } else {
+      modelWeekly429(res);
+    }
+  });
+  const upstreamPort = await listen(upstream);
+
+  const am = new AccountManager(makeAccounts(2), 0.98);
+  const proxy = startProxy(am, upstreamPort, {
+    modelFallbacks: { 'claude-fable-5': ['claude-opus-4-8'] },
+    continuityMode: true,
+    rateLimitFailovers: 1,
+  });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await post(proxyPort, 'claude-fable-5');
+    const json = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(json.served, 'claude-opus-4-8');
+    assert.deepEqual(attempts.map(a => a.model), [
+      'claude-fable-5',
+      'claude-fable-5',
+      'claude-opus-4-8',
+    ]);
+    assert.ok(am.accounts.every(a => a.status === 'active'));
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 test('single-account bare 429 recovers on Fable without Opus fallback', async () => {
   let fableAttempts = 0;
   let opusAttempts = 0;

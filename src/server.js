@@ -626,7 +626,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // tried429/tried5xx/authRetried hold account OBJECTS (not indexes), and
         // `held` is the acquired account OBJECT — both stable across a concurrent
         // removeAccount() re-index, so a release/exclude can't target the wrong account.
-        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), tried429: new Set(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? req.socket : null, sawModelWeekly: false, continuity, continuityDeadlineAt: null, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs };
+        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), tried429: new Set(), transient429s: new Map(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? req.socket : null, sawModelWeekly: false, continuity, continuityDeadlineAt: null, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs };
         try {
           if (isStatusRequest) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1161,6 +1161,25 @@ function sendUpstreamTimeout(res, ctx) {
   return true;
 }
 
+function reset429Attempts(ctx) {
+  ctx.tried429.clear();
+  ctx.transient429s.clear();
+}
+
+function rememberTransient429(ctx, account, retryUntil) {
+  ctx.transient429s.set(account, Math.max(ctx.transient429s.get(account) || 0, retryUntil));
+}
+
+function coolConfirmedRateLimits(accountManager, ctx, successfulAccount) {
+  const now = Date.now();
+  for (const [account, retryUntil] of ctx.transient429s) {
+    if (account === successfulAccount) continue;
+    const remainingSeconds = Math.ceil((retryUntil - now) / 1000);
+    if (remainingSeconds > 0) accountManager.markRateLimited(account, remainingSeconds);
+  }
+  ctx.transient429s.clear();
+}
+
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
 
@@ -1205,7 +1224,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       if (fallback) {
         console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (no usable account for ${ctx.model})`);
         ctx.model = fallback.model;
-        ctx.tried429.clear();
+        reset429Attempts(ctx);
         ctx.tried5xx.clear();
         return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
       }
@@ -1229,7 +1248,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       deadlineMode ? startContinuityDeadline(ctx) : null,
     );
     if (!waited) break;
-    ctx.tried429.clear();
+    reset429Attempts(ctx);
     ctx.tried5xx.clear();
     retryCount = 0;
   }
@@ -1273,7 +1292,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       if (fallback) {
         console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (no usable account for ${ctx.model})`);
         ctx.model = fallback.model;
-        ctx.tried429.clear();
+        reset429Attempts(ctx);
         ctx.tried5xx.clear();
         return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
       }
@@ -1515,6 +1534,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       let retryAfter = parseInt(upstreamRes.headers.get('retry-after'), 10);
       if (Number.isNaN(retryAfter)) retryAfter = 60;
       retryAfter = Math.min(Math.max(retryAfter, 1), 300); // clamp [1s, 5m]
+      const retryUntil = Date.now() + retryAfter * 1000;
       const responseBody = await readBodyBounded(upstreamRes.body, ctx.maxResponseBytes);
       if (responseBody === null) {
         ctx.status = 502;
@@ -1561,7 +1581,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
           if (fallback && !res.destroyed) {
             console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (fleet exhausted for ${ctx.model})`);
             ctx.model = fallback.model;
-            ctx.tried429.clear();
+            reset429Attempts(ctx);
             ctx.tried5xx.clear();
             return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
           }
@@ -1590,7 +1610,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
             sendSaved429(res, ctx);
             return;
           }
-          ctx.tried429.clear();
+          reset429Attempts(ctx);
           return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
         }
         ctx.status = 429;
@@ -1640,25 +1660,28 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // concurrency limit (the account still has token quota, but is being hit
       // too fast) — or a transient / global limit. Try ANOTHER account for THIS
       // request (per-request exclusion via ctx.tried429) so concurrent overflow
-      // spreads to an idle account instead of failing. Crucially we do NOT
-      // throttle the account: throttling on a request-global 429 would poison
-      // the fleet for unrelated requests. The configured failover budget bounds
-      // this replay before continuity handling or passthrough; no
-      // account state is mutated either way.
+      // spreads to an idle account instead of failing. A completed same-model
+      // alternate confirms the first limit was account-local and applies the
+      // remaining retry-after; otherwise no account is throttled. The configured
+      // failover budget bounds this replay before continuity handling or passthrough.
       ctx.tried429.add(account);
+      rememberTransient429(ctx, account, retryUntil);
       const failoverLimit = ctx.continuity.rateLimitFailovers;
       if (!res.destroyed && retryCount < maxRetries && ctx.tried429.size <= failoverLimit
           && (accountManager.anyUsable(ctx.tried429, ctx.model)
             || accountManager.anyCapped(ctx.tried429, ctx.model))) {
         console.log(`[TeamClaude] 429 (rate/transient) on "${account.name}" — switching account for this request`);
         if (logDir) {
-          logSections.push(`=== RESPONSE 429 — rate/transient, switching account (not throttled) ===\n${formatHeaders(upstreamRes.headers)}`);
+          logSections.push(`=== RESPONSE 429 — rate/transient, switching account pending classification ===\n${formatHeaders(upstreamRes.headers)}`);
           writeRequestLog(logDir, reqId, logSections);
         }
         releaseHeld(); // free this account's slot before trying another
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
       }
 
+      // Without an alternate success this can be a request-global limit. Do not
+      // carry account-local cooldown candidates into the shared continuity retry.
+      ctx.transient429s.clear();
       const maxOverload = Math.max(0, envInt('TEAMCLAUDE_OVERLOAD_RETRIES', 6));
       const deadlineMode = ctx.continuity.enabled && ctx.continuity.maxWaitMs > 0;
       const deadlineAt = deadlineMode ? startContinuityDeadline(ctx) : null;
@@ -1682,7 +1705,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         const waited = await ctx.continuity.waitGlobal(ctx.abortSignal, ctx);
         if (ctx.abortSignal?.aborted || res.destroyed) return;
         if (waited) {
-          ctx.tried429.clear();
+          reset429Attempts(ctx);
           ctx.tried5xx.clear();
           return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
         }
@@ -1929,6 +1952,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         // injected error event triggers. No account state is mutated.
         console.log(`[TeamClaude] Upstream stream ${outcome.reason} on "${account.name}" — appended retryable error event for client-side retry`);
       }
+      if (upstreamRes.ok && outcome.successfulTerminal && !res.destroyed) {
+        coolConfirmedRateLimits(accountManager, ctx, account);
+      }
       if (logDir) {
         const loggedBody = Buffer.concat(streamLog.chunks, streamLog.bytes).toString();
         const truncation = streamLog.truncated
@@ -1952,6 +1978,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         return;
       }
       extractUsageFromBody(buf, account, accountManager);
+      if (upstreamRes.ok) coolConfirmedRateLimits(accountManager, ctx, account);
       if (logDir) {
         if (buf.length === 0) {
           logSections.push(`=== RESPONSE BODY ===\n(empty)`);
@@ -2109,6 +2136,7 @@ async function streamResponse(
   const decoder = new TextDecoder();
   let sseBuffer = '';
   const framer = recover ? new SseFramer() : null;
+  const terminalTracker = framer || new SseFramer();
   const bufferedFrames = transactional ? [] : null;
   let bufferedBytes = 0;
   let spillFile = null;
@@ -2122,6 +2150,7 @@ async function streamResponse(
     reason: null,
     preStreamFailure: null,
     limitExceeded: false,
+    successfulTerminal: false,
   };
 
   // Append a well-formed retryable error frame and end. Only called when every
@@ -2305,6 +2334,7 @@ async function streamResponse(
       if (res.destroyed) break;
 
       const bytes = framer ? framer.push(step.value) : step.value;
+      if (!framer) terminalTracker.push(step.value);
       if (!bytes || bytes.length === 0) continue; // partial frame still buffering
 
       // Handle backpressure — also bail out if client disconnects,
@@ -2362,6 +2392,7 @@ async function streamResponse(
     // being handed back for replay (preStreamFailure) must stay untouched.
     if (res.headersSent && !res.writableEnded) res.end();
   }
+  outcome.successfulTerminal = terminalTracker.terminalSucceeded;
   return outcome;
 }
 
