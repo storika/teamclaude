@@ -136,18 +136,20 @@ test('all accounts exhausted → bounded retries, returns 429', async () => {
 });
 
 // A non-exhaustion 429 (request-rate / concurrency limit) on a busy account
-// must fail the request OVER to an idle account — not pass the 429 to the
-// client. This is the real-world case: all concurrent traffic pinned to one
-// account (use-or-lose primary) hits its RPM limit while it still has token
-// quota; the overflow should spill to a healthy account.
-test('non-exhaustion 429 fails over to a healthy account (no throttle)', async () => {
+// must fail the request OVER to an idle account. Once that alternate succeeds,
+// the first 429 is confirmed account-local, so honor its retry-after on later
+// requests instead of hammering the same account again.
+test('successful 429 failover cools the limited account for later requests', async () => {
+  const hits = { a: 0, b: 0 };
   const upstream = http.createServer((req, res) => {
     const auth = req.headers['authorization'] || '';
     if (auth.includes('tok-a')) {
+      hits.a++;
       // Rate/concurrency 429: short retry-after, NO quota-exhaustion signals.
       res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' });
       res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
     } else {
+      hits.b++;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     }
@@ -169,8 +171,17 @@ test('non-exhaustion 429 fails over to a healthy account (no throttle)', async (
     });
     await res.text();
     assert.equal(res.status, 200);                  // served by the idle account, not 429'd to client
-    assert.equal(am.accounts[0].status, 'active');  // rate-limited account NOT throttled (still usable)
+    assert.equal(am.accounts[0].status, 'throttled');
     assert.equal(am.accounts[1].status, 'active');
+
+    const next = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    await next.text();
+    assert.equal(next.status, 200);
+    assert.deepEqual(hits, { a: 1, b: 2 }, 'later requests must skip the cooling account');
   } finally {
     proxy.close();
     upstream.close();
@@ -278,6 +289,8 @@ test('continuity mode contains a global 429 burst and recovers without surfacing
     await res.text();
     assert.equal(res.status, 200, 'the proxy should hold and recover the request');
     assert.ok(upstreamHits < 8, `global 429 should not sweep all accounts, got ${upstreamHits} hits`);
+    assert.ok(am.accounts.every(a => a.status === 'active'),
+      'global recovery must not leave an account cooldown behind');
   } finally {
     proxy.close();
     upstream.close();

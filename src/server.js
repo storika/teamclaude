@@ -626,7 +626,7 @@ export function createProxyServer(accountManager, config, hooks = {}) {
         // tried429/tried5xx/authRetried hold account OBJECTS (not indexes), and
         // `held` is the acquired account OBJECT — both stable across a concurrent
         // removeAccount() re-index, so a release/exclude can't target the wrong account.
-        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), tried429: new Set(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? req.socket : null, sawModelWeekly: false, continuity, continuityDeadlineAt: null, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs };
+        const ctx = { account: null, status: null, model: null, provider, authRetried: new Set(), tried429: new Set(), transient429s: new Map(), tried5xx: new Set(), overloadRetries: 0, capacityWaits: 0, held: null, queueTimeoutMs, abortSignal: null, affinityKey: sessionAffinity ? req.socket : null, sawModelWeekly: false, continuity, continuityDeadlineAt: null, last429: null, modelFallbacks: config.modelFallbacks || null, fallbackQueue: undefined, streamRecovery, maxResponseBytes, upstreamResponseTimeoutMs, streamIdleTimeoutMs, streamTotalTimeoutMs };
         try {
           if (isStatusRequest) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1161,6 +1161,13 @@ function sendUpstreamTimeout(res, ctx) {
   return true;
 }
 
+function coolConfirmedRateLimits(accountManager, ctx) {
+  for (const [account, retryAfter] of ctx.transient429s) {
+    accountManager.markRateLimited(account, retryAfter);
+  }
+  ctx.transient429s.clear();
+}
+
 async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
 
@@ -1640,25 +1647,28 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // concurrency limit (the account still has token quota, but is being hit
       // too fast) — or a transient / global limit. Try ANOTHER account for THIS
       // request (per-request exclusion via ctx.tried429) so concurrent overflow
-      // spreads to an idle account instead of failing. Crucially we do NOT
-      // throttle the account: throttling on a request-global 429 would poison
-      // the fleet for unrelated requests. The configured failover budget bounds
-      // this replay before continuity handling or passthrough; no
-      // account state is mutated either way.
+      // spreads to an idle account instead of failing. A successful alternate
+      // confirms the first limit was account-local and applies its retry-after;
+      // otherwise no account is throttled. The configured failover budget bounds
+      // this replay before continuity handling or passthrough.
       ctx.tried429.add(account);
+      ctx.transient429s.set(account, retryAfter);
       const failoverLimit = ctx.continuity.rateLimitFailovers;
       if (!res.destroyed && retryCount < maxRetries && ctx.tried429.size <= failoverLimit
           && (accountManager.anyUsable(ctx.tried429, ctx.model)
             || accountManager.anyCapped(ctx.tried429, ctx.model))) {
         console.log(`[TeamClaude] 429 (rate/transient) on "${account.name}" — switching account for this request`);
         if (logDir) {
-          logSections.push(`=== RESPONSE 429 — rate/transient, switching account (not throttled) ===\n${formatHeaders(upstreamRes.headers)}`);
+          logSections.push(`=== RESPONSE 429 — rate/transient, switching account pending classification ===\n${formatHeaders(upstreamRes.headers)}`);
           writeRequestLog(logDir, reqId, logSections);
         }
         releaseHeld(); // free this account's slot before trying another
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
       }
 
+      // Without an alternate success this can be a request-global limit. Do not
+      // carry account-local cooldown candidates into the shared continuity retry.
+      ctx.transient429s.clear();
       const maxOverload = Math.max(0, envInt('TEAMCLAUDE_OVERLOAD_RETRIES', 6));
       const deadlineMode = ctx.continuity.enabled && ctx.continuity.maxWaitMs > 0;
       const deadlineAt = deadlineMode ? startContinuityDeadline(ctx) : null;
@@ -1804,6 +1814,10 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         }));
       }
       return;
+    }
+
+    if (upstreamRes.ok && ctx.transient429s.size > 0) {
+      coolConfirmedRateLimits(accountManager, ctx);
     }
 
     // Log response headers
