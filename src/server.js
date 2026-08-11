@@ -1161,9 +1161,22 @@ function sendUpstreamTimeout(res, ctx) {
   return true;
 }
 
-function coolConfirmedRateLimits(accountManager, ctx) {
-  for (const [account, retryAfter] of ctx.transient429s) {
-    accountManager.markRateLimited(account, retryAfter);
+function reset429Attempts(ctx) {
+  ctx.tried429.clear();
+  ctx.transient429s.clear();
+}
+
+function rememberTransient429(ctx, account, retryAfter) {
+  const retryUntil = Date.now() + retryAfter * 1000;
+  ctx.transient429s.set(account, Math.max(ctx.transient429s.get(account) || 0, retryUntil));
+}
+
+function coolConfirmedRateLimits(accountManager, ctx, successfulAccount) {
+  const now = Date.now();
+  for (const [account, retryUntil] of ctx.transient429s) {
+    if (account === successfulAccount) continue;
+    const remainingSeconds = Math.ceil((retryUntil - now) / 1000);
+    if (remainingSeconds > 0) accountManager.markRateLimited(account, remainingSeconds);
   }
   ctx.transient429s.clear();
 }
@@ -1212,7 +1225,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       if (fallback) {
         console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (no usable account for ${ctx.model})`);
         ctx.model = fallback.model;
-        ctx.tried429.clear();
+        reset429Attempts(ctx);
         ctx.tried5xx.clear();
         return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
       }
@@ -1236,7 +1249,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       deadlineMode ? startContinuityDeadline(ctx) : null,
     );
     if (!waited) break;
-    ctx.tried429.clear();
+    reset429Attempts(ctx);
     ctx.tried5xx.clear();
     retryCount = 0;
   }
@@ -1280,7 +1293,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       if (fallback) {
         console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (no usable account for ${ctx.model})`);
         ctx.model = fallback.model;
-        ctx.tried429.clear();
+        reset429Attempts(ctx);
         ctx.tried5xx.clear();
         return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
       }
@@ -1568,7 +1581,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
           if (fallback && !res.destroyed) {
             console.log(`[TeamClaude] Model fallback: ${ctx.model} → ${fallback.model} (fleet exhausted for ${ctx.model})`);
             ctx.model = fallback.model;
-            ctx.tried429.clear();
+            reset429Attempts(ctx);
             ctx.tried5xx.clear();
             return forwardRequest(req, res, fallback.body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
           }
@@ -1597,7 +1610,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
             sendSaved429(res, ctx);
             return;
           }
-          ctx.tried429.clear();
+          reset429Attempts(ctx);
           return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
         }
         ctx.status = 429;
@@ -1647,12 +1660,12 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // concurrency limit (the account still has token quota, but is being hit
       // too fast) — or a transient / global limit. Try ANOTHER account for THIS
       // request (per-request exclusion via ctx.tried429) so concurrent overflow
-      // spreads to an idle account instead of failing. A successful alternate
-      // confirms the first limit was account-local and applies its retry-after;
-      // otherwise no account is throttled. The configured failover budget bounds
-      // this replay before continuity handling or passthrough.
+      // spreads to an idle account instead of failing. A completed same-model
+      // alternate confirms the first limit was account-local and applies the
+      // remaining retry-after; otherwise no account is throttled. The configured
+      // failover budget bounds this replay before continuity handling or passthrough.
       ctx.tried429.add(account);
-      ctx.transient429s.set(account, retryAfter);
+      rememberTransient429(ctx, account, retryAfter);
       const failoverLimit = ctx.continuity.rateLimitFailovers;
       if (!res.destroyed && retryCount < maxRetries && ctx.tried429.size <= failoverLimit
           && (accountManager.anyUsable(ctx.tried429, ctx.model)
@@ -1692,7 +1705,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         const waited = await ctx.continuity.waitGlobal(ctx.abortSignal, ctx);
         if (ctx.abortSignal?.aborted || res.destroyed) return;
         if (waited) {
-          ctx.tried429.clear();
+          reset429Attempts(ctx);
           ctx.tried5xx.clear();
           return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);
         }
@@ -1814,10 +1827,6 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         }));
       }
       return;
-    }
-
-    if (upstreamRes.ok && ctx.transient429s.size > 0) {
-      coolConfirmedRateLimits(accountManager, ctx);
     }
 
     // Log response headers
@@ -1943,6 +1952,9 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         // injected error event triggers. No account state is mutated.
         console.log(`[TeamClaude] Upstream stream ${outcome.reason} on "${account.name}" — appended retryable error event for client-side retry`);
       }
+      if (upstreamRes.ok && !outcome.injected && !res.destroyed) {
+        coolConfirmedRateLimits(accountManager, ctx, account);
+      }
       if (logDir) {
         const loggedBody = Buffer.concat(streamLog.chunks, streamLog.bytes).toString();
         const truncation = streamLog.truncated
@@ -1966,6 +1978,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         return;
       }
       extractUsageFromBody(buf, account, accountManager);
+      if (upstreamRes.ok) coolConfirmedRateLimits(accountManager, ctx, account);
       if (logDir) {
         if (buf.length === 0) {
           logSections.push(`=== RESPONSE BODY ===\n(empty)`);
