@@ -222,6 +222,74 @@ test('failed alternate stream does not confirm an account cooldown', async () =>
   }
 });
 
+test('alternate SSE error terminal does not confirm an account cooldown', async () => {
+  const upstream = http.createServer((req, res) => {
+    const auth = req.headers['authorization'] || '';
+    if (auth.includes('tok-a')) {
+      res.writeHead(429, { 'retry-after': '60', 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n');
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  const proxy = startProxy(am, upstreamPort);
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.ok(am.accounts.every(a => a.status === 'active'));
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('completed alternate SSE confirms an account cooldown', async () => {
+  const upstream = http.createServer((req, res) => {
+    const auth = req.headers['authorization'] || '';
+    if (auth.includes('tok-a')) {
+      res.writeHead(429, { 'retry-after': '60', 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: response.completed\ndata: {"type":"response.completed","response":{}}\n\n');
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  const proxy = startProxy(am, upstreamPort, { streamRecovery: false });
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(am.accounts[0].status, 'throttled');
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
 test('confirmed cooldown uses the remaining retry-after window', async () => {
   const upstream = http.createServer((req, res) => {
     const auth = req.headers['authorization'] || '';
@@ -234,6 +302,43 @@ test('confirmed cooldown uses the remaining retry-after window', async () => {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     }, 1100);
+  });
+  const upstreamPort = await listen(upstream);
+  const am = new AccountManager([
+    { name: 'a', type: 'oauth', accessToken: 'tok-a', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+    { name: 'b', type: 'oauth', accessToken: 'tok-b', refreshToken: 'r', expiresAt: Date.now() + 3600_000 },
+  ], 0.98);
+  const proxy = startProxy(am, upstreamPort);
+  const proxyPort = await listen(proxy);
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.equal(am.accounts[0].status, 'active');
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});
+
+test('retry-after starts when the rejected response headers arrive', async () => {
+  const upstream = http.createServer((req, res) => {
+    const auth = req.headers['authorization'] || '';
+    if (auth.includes('tok-a')) {
+      res.writeHead(429, { 'retry-after': '1', 'content-type': 'application/json' });
+      res.flushHeaders();
+      setTimeout(() => {
+        res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error' } }));
+      }, 1100);
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
   });
   const upstreamPort = await listen(upstream);
   const am = new AccountManager([

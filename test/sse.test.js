@@ -49,14 +49,24 @@ test('terminal detection: event name, error, data-only JSON, [DONE], CRLF', () =
   let f = new SseFramer();
   f.push(b('event: error\ndata: {"type":"error","error":{"type":"overloaded_error"}}\n\n'));
   assert.equal(f.sawTerminal, true, 'error event');
+  assert.equal(f.terminalSucceeded, false, 'error event is not successful');
+
+  for (const type of ['response.failed', 'response.incomplete']) {
+    f = new SseFramer();
+    f.push(b(`event: ${type}\ndata: {"type":"${type}"}\n\n`));
+    assert.equal(f.sawTerminal, true, `${type} terminal`);
+    assert.equal(f.terminalSucceeded, false, `${type} is not successful`);
+  }
 
   f = new SseFramer();
   f.push(b('data: {"type":"response.completed","response":{}}\n\n'));
   assert.equal(f.sawTerminal, true, 'data-only response.completed');
+  assert.equal(f.terminalSucceeded, true, 'response.completed is successful');
 
   f = new SseFramer();
   f.push(b('data: [DONE]\n\n'));
   assert.equal(f.sawTerminal, true, '[DONE] marker');
+  assert.equal(f.terminalSucceeded, true, '[DONE] is successful');
 
   f = new SseFramer();
   f.push(b('event: message_stop\r\ndata: {"type":"message_stop"}\r\n\r\n'));

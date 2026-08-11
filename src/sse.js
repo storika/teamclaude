@@ -40,6 +40,7 @@ const TERMINAL_EVENTS = new Set([
   'message_stop', 'error',
   'response.completed', 'response.failed', 'response.incomplete',
 ]);
+const SUCCESS_TERMINAL_EVENTS = new Set(['message_stop', 'response.completed', '[DONE]']);
 // A data line longer than this is a content delta, never a terminal marker —
 // skip the JSON parse for it (terminal events are tiny).
 const MAX_TERMINAL_DATA_PARSE = 2048;
@@ -72,6 +73,7 @@ export class SseFramer {
     this.maxBufferedBytes = maxBufferedBytes;
     this.pending = EMPTY;
     this.sawTerminal = false;
+    this.terminalSucceeded = false;
     // Set when a frame exceeded maxBufferedBytes: framing is abandoned and
     // chunks pass straight through (terminal tracking falls back to a rolling
     // substring scan — see _scanRaw).
@@ -137,20 +139,24 @@ export class SseFramer {
       // one wins — and multiple `data:` lines concatenate with newlines.
       const eventLines = [...block.matchAll(/^event:[ \t]?(.*)$/gm)];
       if (eventLines.length) {
-        if (TERMINAL_EVENTS.has(eventLines[eventLines.length - 1][1].trim())) {
-          this.sawTerminal = true;
-        }
+        this._recordTerminal(eventLines[eventLines.length - 1][1].trim());
         continue;
       }
       const dataLines = [...block.matchAll(/^data:[ \t]?(.*)$/gm)].map(m => m[1]);
       if (!dataLines.length) continue;
       const data = dataLines.join('\n').trim();
-      if (data === '[DONE]') { this.sawTerminal = true; continue; }
+      if (data === '[DONE]') { this._recordTerminal(data); continue; }
       if (data.length > MAX_TERMINAL_DATA_PARSE || !data.startsWith('{')) continue;
       try {
-        if (TERMINAL_EVENTS.has(JSON.parse(data)?.type)) this.sawTerminal = true;
+        this._recordTerminal(JSON.parse(data)?.type);
       } catch { /* not JSON — not a terminal marker */ }
     }
+  }
+
+  _recordTerminal(type) {
+    if (!TERMINAL_EVENTS.has(type) && type !== '[DONE]') return;
+    this.sawTerminal = true;
+    this.terminalSucceeded = SUCCESS_TERMINAL_EVENTS.has(type);
   }
 
   // Passthrough-mode terminal scan: a data line can never contain a raw
@@ -160,10 +166,9 @@ export class SseFramer {
   _scanRaw(text) {
     if (this.sawTerminal) return;
     const hay = this._rawTail + text;
-    if (/\r?\n\r?\nevent:[ \t]?(message_stop|error|response\.(completed|failed|incomplete))[ \t]*\r?\n/.test(hay)
-      || /\r?\ndata:[ \t]?\[DONE\]/.test(hay)) {
-      this.sawTerminal = true;
-    }
+    const event = hay.match(/\r?\n\r?\nevent:[ \t]?(message_stop|error|response\.(completed|failed|incomplete))[ \t]*\r?\n/);
+    if (event) this._recordTerminal(event[1]);
+    else if (/\r?\ndata:[ \t]?\[DONE\]/.test(hay)) this._recordTerminal('[DONE]');
     this._rawTail = hay.slice(-64);
   }
 }

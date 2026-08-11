@@ -1166,8 +1166,7 @@ function reset429Attempts(ctx) {
   ctx.transient429s.clear();
 }
 
-function rememberTransient429(ctx, account, retryAfter) {
-  const retryUntil = Date.now() + retryAfter * 1000;
+function rememberTransient429(ctx, account, retryUntil) {
   ctx.transient429s.set(account, Math.max(ctx.transient429s.get(account) || 0, retryUntil));
 }
 
@@ -1535,6 +1534,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       let retryAfter = parseInt(upstreamRes.headers.get('retry-after'), 10);
       if (Number.isNaN(retryAfter)) retryAfter = 60;
       retryAfter = Math.min(Math.max(retryAfter, 1), 300); // clamp [1s, 5m]
+      const retryUntil = Date.now() + retryAfter * 1000;
       const responseBody = await readBodyBounded(upstreamRes.body, ctx.maxResponseBytes);
       if (responseBody === null) {
         ctx.status = 502;
@@ -1665,7 +1665,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
       // remaining retry-after; otherwise no account is throttled. The configured
       // failover budget bounds this replay before continuity handling or passthrough.
       ctx.tried429.add(account);
-      rememberTransient429(ctx, account, retryAfter);
+      rememberTransient429(ctx, account, retryUntil);
       const failoverLimit = ctx.continuity.rateLimitFailovers;
       if (!res.destroyed && retryCount < maxRetries && ctx.tried429.size <= failoverLimit
           && (accountManager.anyUsable(ctx.tried429, ctx.model)
@@ -1952,7 +1952,7 @@ async function forwardRequest(req, res, body, accountManager, upstream, retryCou
         // injected error event triggers. No account state is mutated.
         console.log(`[TeamClaude] Upstream stream ${outcome.reason} on "${account.name}" — appended retryable error event for client-side retry`);
       }
-      if (upstreamRes.ok && !outcome.injected && !res.destroyed) {
+      if (upstreamRes.ok && outcome.successfulTerminal && !res.destroyed) {
         coolConfirmedRateLimits(accountManager, ctx, account);
       }
       if (logDir) {
@@ -2136,6 +2136,7 @@ async function streamResponse(
   const decoder = new TextDecoder();
   let sseBuffer = '';
   const framer = recover ? new SseFramer() : null;
+  const terminalTracker = framer || new SseFramer();
   const bufferedFrames = transactional ? [] : null;
   let bufferedBytes = 0;
   let spillFile = null;
@@ -2149,6 +2150,7 @@ async function streamResponse(
     reason: null,
     preStreamFailure: null,
     limitExceeded: false,
+    successfulTerminal: false,
   };
 
   // Append a well-formed retryable error frame and end. Only called when every
@@ -2332,6 +2334,7 @@ async function streamResponse(
       if (res.destroyed) break;
 
       const bytes = framer ? framer.push(step.value) : step.value;
+      if (!framer) terminalTracker.push(step.value);
       if (!bytes || bytes.length === 0) continue; // partial frame still buffering
 
       // Handle backpressure — also bail out if client disconnects,
@@ -2389,6 +2392,7 @@ async function streamResponse(
     // being handed back for replay (preStreamFailure) must stay untouched.
     if (res.headersSent && !res.writableEnded) res.end();
   }
+  outcome.successfulTerminal = terminalTracker.terminalSucceeded;
   return outcome;
 }
 
