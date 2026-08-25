@@ -992,23 +992,38 @@ export class AccountManager {
     if (!account) return;
 
     // Unified rate limits (Claude Max)
-    const codexPrimary = parseFloat(headers['x-codex-primary-used-percent']);
-    const codexSecondary = parseFloat(headers['x-codex-secondary-used-percent']);
-    const u5h = Number.isFinite(codexPrimary)
-      ? codexPrimary / 100
-      : parseFloat(headers['anthropic-ratelimit-unified-5h-utilization']);
-    const u7d = Number.isFinite(codexSecondary)
-      ? codexSecondary / 100
-      : parseFloat(headers['anthropic-ratelimit-unified-7d-utilization']);
+    // Newer Codex backends put the WEEKLY window in the PRIMARY header slot
+    // (x-codex-primary-window-minutes: 10080); slot position no longer says
+    // which window it is. Map by window length when window-minutes is present
+    // (>= 1440 min = weekly), fall back to slot position when it is absent.
+    let u5h = NaN, u7d = NaN, r5hHdr = null, r7dHdr = null;
+    for (const slot of ['primary', 'secondary']) {
+      const used = parseFloat(headers[`x-codex-${slot}-used-percent`]);
+      if (!Number.isFinite(used)) continue;
+      const win = parseInt(headers[`x-codex-${slot}-window-minutes`], 10);
+      if (Number.isFinite(win) && win === 0) continue; // absent window
+      const reset = headers[`x-codex-${slot}-reset-at`] || null;
+      const weekly = Number.isFinite(win) ? win >= 1440 : slot === 'secondary';
+      if (weekly) { u7d = used / 100; r7dHdr = reset; }
+      else { u5h = used / 100; r5hHdr = reset; }
+    }
+    if (isNaN(u5h)) u5h = parseFloat(headers['anthropic-ratelimit-unified-5h-utilization']);
+    if (isNaN(u7d)) u7d = parseFloat(headers['anthropic-ratelimit-unified-7d-utilization']);
     if (!isNaN(u5h)) account.quota.unified5h = u5h;
     if (!isNaN(u7d)) account.quota.unified7d = u7d;
 
-    const r5h = headers['x-codex-primary-reset-at']
-      || headers['anthropic-ratelimit-unified-5h-reset'];
-    const r7d = headers['x-codex-secondary-reset-at']
-      || headers['anthropic-ratelimit-unified-7d-reset'];
+    const r5h = r5hHdr || headers['anthropic-ratelimit-unified-5h-reset'];
+    const r7d = r7dHdr || headers['anthropic-ratelimit-unified-7d-reset'];
     if (r5h) account.quota.unified5hReset = parseInt(r5h, 10) * 1000;
     if (r7d) account.quota.unified7dReset = parseInt(r7d, 10) * 1000;
+    // A weekly-only response leaves the session window untouched (never
+    // carries a stale 5h forward as capping) — clear a 5h gauge whose reset
+    // has passed even when this response did not re-report it.
+    const q5r = account.quota.unified5hReset;
+    if (q5r && Date.now() >= q5r) {
+      account.quota.unified5h = null;
+      account.quota.unified5hReset = null;
+    }
 
     const uStatus = headers['anthropic-ratelimit-unified-status'];
     const codexReached = headers['x-codex-rate-limit-reached-type'];
